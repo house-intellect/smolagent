@@ -2,6 +2,11 @@
 STACK_DIR="$HOME/local-ai-stack"
 # Repo root = the directory containing this script (works from any clone/cwd).
 SMOL_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# Machine-local environment (e.g. GRAPHIX_TARGET for the remote Strata engine).
+# Not part of the repo; create it to avoid exporting vars by hand every run.
+if [ -f "$HOME/.config/smolagent/env.sh" ]; then
+    . "$HOME/.config/smolagent/env.sh"
+fi
 SCRIPT_PATH="$SMOL_DIR/smolagent.py"
 PYTHON_EXEC="$SMOL_DIR/.venv/bin/python"
 

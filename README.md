@@ -124,6 +124,16 @@ agent is still running when the wait expires it is left running and the log path
 | `OPENAI_API_KEY` / `GEMINI_API_KEY` | `not-needed` | Optional auth for the inference/vision endpoints. |
 | `FIRECRAWL_API_KEY` | *(empty)* | Enables the Firecrawl search/scrape backends in `web_search`. |
 
+Machine-specific variables (e.g. `GRAPHIX_TARGET` when your Strata engine runs on
+another host) can be persisted in `~/.config/smolagent/env.sh` — `agent.sh` sources
+it at startup if present, so no env needs exporting by hand:
+
+```sh
+# ~/.config/smolagent/env.sh
+export GRAPHIX_TARGET=user@host
+export GRAPHIX_REMOTE_PORT=8080
+```
+
 ## Notes
 
 - The agent state lives in `~/.local/state/smolagent/` (gemini consultation pin, handoff
