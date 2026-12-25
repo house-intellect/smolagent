@@ -1,10 +1,15 @@
 #!/bin/sh
 STACK_DIR="$HOME/local-ai-stack"
-SMOL_DIR="$HOME/PythonProjects/smolagent"
+# Repo root = the directory containing this script (works from any clone/cwd).
+SMOL_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 SCRIPT_PATH="$SMOL_DIR/smolagent.py"
 PYTHON_EXEC="$SMOL_DIR/.venv/bin/python"
 
 STRATA_HOST="${STRATA_HOST:-127.0.0.1}"
+# Remote fallback: when Strata is not installed locally, tunnel to this host's
+# Strata engine over SSH (same model + KV-cache config as the local one).
+GRAPHIX_TARGET="${GRAPHIX_TARGET:-}"
+GRAPHIX_REMOTE_PORT="${GRAPHIX_REMOTE_PORT:-8080}"
 STRATA_STATE_DIR="$HOME/.local/state/strata"
 STRATA_BIN="${STRATA_BIN:-$(command -v strata 2>/dev/null || echo "$HOME/.local/bin/strata")}"
 
@@ -58,6 +63,7 @@ MODEL_ARG="$STRATA_MODEL"
 NON_INTERACTIVE_ARG=""
 THINKING_ARG=""
 LIST_MODELS=0
+VERBOSE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -80,6 +86,10 @@ while [ $# -gt 0 ]; do
             ;;
         -t|--thinking)
             THINKING_ARG="-t"
+            shift
+            ;;
+        -v|--verbose)
+            VERBOSE=1
             shift
             ;;
         -l|--list-models)
@@ -105,7 +115,7 @@ if [ $LIST_MODELS -eq 0 ]; then
     if [ -z "$PROMPT_TEXT" ] && [ -z "$FILE_ARG" ] && [ -z "$IMAGE_ARG" ]; then
         if [ ! -t 0 ]; then
             echo "Error: No prompt, text file, or image provided."
-            echo "Usage: $0 [-m model] [-t] [-f file] [-i image_or_folder] [-l] \"Your prompt here\""
+            echo "Usage: $0 [-m model] [-t] [-v] [-f file] [-i image_or_folder] [-l] \"Your prompt here\""
             echo "Use '$0 -t' to run with high reasoning effort."
             echo "Use '$0 -l' to list available models from the local Strata server."
             exit 1
@@ -133,7 +143,8 @@ fi
 
 unset all_proxy ALL_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
 
-# 2. Ensure local Strata server is running
+# 2. Ensure a Strata server is reachable: local start script, local binary,
+# --- or (when Strata is not installed locally at all) an SSH tunnel to a remote host.
 STRATA_URL="http://$STRATA_HOST:$STRATA_PORT"
 STRATA_API_BASE="$STRATA_URL/v1"
 
@@ -142,6 +153,7 @@ strata_ready() {
 }
 
 STRATA_START_SCRIPT="${STRATA_START_SCRIPT:-$HOME/strata_start.sh}"
+TUNNEL_PID=""
 
 if ! strata_ready; then
     if [ -x "$STRATA_START_SCRIPT" ]; then
@@ -151,12 +163,7 @@ if ! strata_ready; then
         else
             "$STRATA_START_SCRIPT" -- --port "$STRATA_PORT" || exit 1
         fi
-    else
-        if [ ! -x "$STRATA_BIN" ]; then
-            echo "Error: Strata is not running on $STRATA_URL and neither '$STRATA_START_SCRIPT' nor '$STRATA_BIN' was found."
-            exit 1
-        fi
-
+    elif [ -x "$STRATA_BIN" ]; then
         STARTED=0
         if [ -n "$STRATA_PROFILE" ]; then
             echo "Starting Strata runtime profile '$STRATA_PROFILE' on port $STRATA_PORT..."
@@ -184,6 +191,32 @@ if ! strata_ready; then
                 i=$((i + 1))
             done
         fi
+    else
+        # Strata is not installed locally: tunnel to the remote Strata engine
+        # (same config) and use that instead.
+        if [ -z "$GRAPHIX_TARGET" ]; then
+            echo "Error: Strata not installed locally and not running on $STRATA_URL."
+            echo "Set GRAPHIX_TARGET=user@host to tunnel to a remote Strata engine."
+            exit 1
+        fi
+        echo "Strata not installed locally and not running on $STRATA_URL; tunnelling to $GRAPHIX_TARGET..."
+        ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+            -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+            -N -L "$STRATA_PORT:127.0.0.1:$GRAPHIX_REMOTE_PORT" "$GRAPHIX_TARGET" &
+        TUNNEL_PID=$!
+
+        i=1
+        while [ $i -le 20 ]; do
+            if strata_ready; then
+                break
+            fi
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                echo "Error: SSH tunnel to $GRAPHIX_TARGET exited before Strata became ready."
+                exit 1
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
     fi
 
     if ! strata_ready; then
@@ -191,6 +224,7 @@ if ! strata_ready; then
         if [ -f "$STACK_DIR/strata_agent.log" ]; then
             tail -n 20 "$STACK_DIR/strata_agent.log"
         fi
+        [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null
         exit 1
     fi
 fi
@@ -210,11 +244,31 @@ elif [ -n "${STRATA_MODEL:-}" ] && [ -z "${MODEL:-}" ]; then
     export MODEL="$STRATA_MODEL"
 fi
 
+# Verbose diagnostics: structured event log (durations/TPS/cached tokens) plus
+# the exact prompt+tools sent to Strata each step. See smolagent.py VERBOSE_LOG.
+if [ "$VERBOSE" = "1" ]; then
+    export SMOLAGENT_VERBOSE=1
+    : "${SMOLAGENT_VERBOSE_LOG:=/tmp/smolagent_verbose.log}"
+    export SMOLAGENT_VERBOSE_LOG
+    {
+        echo ""
+        echo "===== RUN $(date '+%Y-%m-%d %H:%M:%S') model=${MODEL:-?} ====="
+    } >> "$SMOLAGENT_VERBOSE_LOG"
+fi
+
 # 3. Run Python agent (POSIX compatible argument passing)
 if [ $LIST_MODELS -eq 1 ]; then
-    exec env -u all_proxy -u ALL_PROXY -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY "$PYTHON_EXEC" "$SCRIPT_PATH" --api-base "$STRATA_API_BASE" -l
+    env -u all_proxy -u ALL_PROXY -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY "$PYTHON_EXEC" "$SCRIPT_PATH" --api-base "$STRATA_API_BASE" -l
 elif [ -n "$TASK_PROMPT" ]; then
-    exec env -u all_proxy -u ALL_PROXY -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY "$PYTHON_EXEC" "$SCRIPT_PATH" --api-base "$STRATA_API_BASE" ${NON_INTERACTIVE_ARG:+"$NON_INTERACTIVE_ARG"} ${THINKING_ARG:+"$THINKING_ARG"} ${MODEL_ARG:+-m "$MODEL_ARG"} $IMAGE_ARGS "$TASK_PROMPT"
+    env -u all_proxy -u ALL_PROXY -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY "$PYTHON_EXEC" "$SCRIPT_PATH" --api-base "$STRATA_API_BASE" ${NON_INTERACTIVE_ARG:+"$NON_INTERACTIVE_ARG"} ${THINKING_ARG:+"$THINKING_ARG"} ${MODEL_ARG:+-m "$MODEL_ARG"} $IMAGE_ARGS "$TASK_PROMPT"
 else
-    exec env -u all_proxy -u ALL_PROXY -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY "$PYTHON_EXEC" "$SCRIPT_PATH" --api-base "$STRATA_API_BASE" ${NON_INTERACTIVE_ARG:+"$NON_INTERACTIVE_ARG"} ${THINKING_ARG:+"$THINKING_ARG"} ${MODEL_ARG:+-m "$MODEL_ARG"} $IMAGE_ARGS
+    env -u all_proxy -u ALL_PROXY -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY "$PYTHON_EXEC" "$SCRIPT_PATH" --api-base "$STRATA_API_BASE" ${NON_INTERACTIVE_ARG:+"$NON_INTERACTIVE_ARG"} ${THINKING_ARG:+"$THINKING_ARG"} ${MODEL_ARG:+-m "$MODEL_ARG"} $IMAGE_ARGS
 fi
+AGENT_RC=$?
+
+# Tear down the SSH tunnel started in step 2 (if any).
+if [ -n "$TUNNEL_PID" ]; then
+    kill "$TUNNEL_PID" 2>/dev/null
+    wait "$TUNNEL_PID" 2>/dev/null
+fi
+exit $AGENT_RC

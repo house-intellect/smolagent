@@ -53,6 +53,13 @@ PREFIX_DIFF_LOG = os.environ.get("SMOLAGENT_PREFIX_DIFF", "1").lower() not in ("
 # run would break the prefix for step N+2, so we cap before it is stored.
 TOOL_OUTPUT_MAX_BYTES = int(os.environ.get("SMOLAGENT_TOOL_OUTPUT_MAX_BYTES") or 12000)
 
+# Verbose diagnostics (SMOLAGENT_VERBOSE=1): structured event log (durations,
+# TPS, cached tokens) plus, per step, the exact canonical prompt+tools sent to
+# Strata. Lets us audit KV-cache reuse and where wall-time goes after the fact.
+VERBOSE_LOG = os.environ.get("SMOLAGENT_VERBOSE", "0").lower() not in ("0", "false", "no")
+VERBOSE_LOG_PATH = os.environ.get("SMOLAGENT_VERBOSE_LOG") or "/tmp/smolagent_verbose.log"
+VERBOSE_DUMP_PROMPTS = os.environ.get("SMOLAGENT_VERBOSE_PROMPTS", "1").lower() not in ("0", "false", "no")
+
 
 def truncate_tool_output(text: str, max_bytes: int | None = None) -> str:
     """Cap a tool observation: keep head + tail with a byte-count marker.
@@ -95,6 +102,10 @@ def _first_mismatch_idx(a: str, b: str) -> int:
 
 
 def _msg_to_canon(m) -> str:
+    if isinstance(m, dict):
+        return _canon(m)
+    if isinstance(m, str):
+        return _canon(m)
     try:
         if hasattr(m, "message_dict"):
             return _canon(m.message_dict())
@@ -157,6 +168,69 @@ def _log_prefix_diff(self, tools_to_call_from, tool_choice, messages) -> None:
     if PREFIX_DIFF_LOG:
         sys.stdout.write(f"\033[2m[prefix-diff] {note}\033[0m\n")
         sys.stdout.flush()
+
+
+# --- Verbose diagnostics helpers (event log + exact per-step prompts) -------
+_VERBOSE_REQ_SEQ = [0]
+
+
+def _verbose_ts() -> str:
+    import datetime
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def _verbose_write(text: str) -> None:
+    """Append to the verbose log file; best-effort, never raises."""
+    if not VERBOSE_LOG:
+        return
+    try:
+        with open(VERBOSE_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        pass
+
+
+def _verbose_event(event: str, **fields) -> None:
+    """One grep-friendly key=value line per event."""
+    if not VERBOSE_LOG:
+        return
+    parts = [_verbose_ts(), event]
+    for k, v in fields.items():
+        if v is not None:
+            parts.append(f"{k}={v}")
+    _verbose_write(" ".join(parts) + "\n")
+
+
+def _verbose_log_request(completion_kwargs, model_id) -> dict:
+    """Dump the exact request going to Strata this step (canonical JSON per
+    message, then tools) and return metadata for perf correlation."""
+    _VERBOSE_REQ_SEQ[0] += 1
+    seq = _VERBOSE_REQ_SEQ[0]
+    msgs = completion_kwargs.get("messages") or []
+    tools = completion_kwargs.get("tools")
+    tool_choice = completion_kwargs.get("tool_choice")
+    try:
+        msg_canon = [_msg_to_canon(m) for m in msgs]
+        prompt_bytes = sum(len(s.encode("utf-8")) for s in msg_canon)
+    except Exception:
+        msg_canon = None
+        prompt_bytes = -1
+    meta = {"seq": seq, "model": model_id, "msgs": len(msgs),
+            "tools": len(tools) if tools else 0, "prompt_bytes": prompt_bytes}
+    _verbose_event("req_start", seq=seq, model=model_id, msgs=meta["msgs"],
+                   tools=meta["tools"], prompt_bytes=prompt_bytes,
+                   tool_choice=tool_choice)
+    if VERBOSE_DUMP_PROMPTS and msg_canon is not None:
+        _verbose_write(f"----- REQ {seq} PROMPT ({len(msg_canon)} msgs, {prompt_bytes} B) -----\n")
+        for m in msg_canon:
+            _verbose_write(m + "\n")
+        if tools:
+            _verbose_write(f"----- REQ {seq} TOOLS -----\n")
+            try:
+                _verbose_write(_canon(tools) + "\n")
+            except Exception:
+                pass
+    return meta
 
 
 class ThinkingOpenAIServerModel(OpenAIServerModel):
@@ -247,6 +321,24 @@ class ThinkingOpenAIServerModel(OpenAIServerModel):
             sys.stdout.write(f"\033[2m⚡ {' | '.join(parts)}\033[0m\n")
             sys.stdout.flush()
 
+        # Verbose event: correlate this response with the request dumped above.
+        if VERBOSE_LOG:
+            cur = getattr(self, "_cur_req", None)
+            seq = cur.get("seq") if isinstance(cur, dict) else None
+            tm = timings if isinstance(timings, dict) else {}
+            _verbose_event(
+                "llm_perf", seq=seq,
+                prompt_n=p_n, cached=cache_n, gen_n=g_n,
+                prefill_tps=(round(p_rate, 1) if p_rate else None),
+                decode_tps=(round(g_rate, 1) if g_rate else None),
+                prefill_s=round(p_s, 3), decode_s=round(g_s, 3),
+                ttft_s=(round(ttft_s, 3) if ttft_s else None),
+                total_s=round(client_total_s, 3),
+                server_prompt_ms=tm.get("prompt_ms"),
+                server_decode_ms=tm.get("predicted_ms"),
+            )
+            self._cur_req = None
+
     def print_perf_summary(self) -> None:
         tot = getattr(self, "_llm_perf_totals", None)
         if not tot or tot.get("reqs", 0) <= 1:
@@ -301,6 +393,18 @@ class ThinkingOpenAIServerModel(OpenAIServerModel):
                 )
             except Exception:
                 pass
+
+            # Verbose: dump the exact prompt going to Strata this step.
+            if VERBOSE_LOG:
+                try:
+                    self._cur_req = _verbose_log_request(completion_kwargs, self.model_id)
+                    m = self._cur_req
+                    sys.stdout.write(
+                        f"\033[2m[verbose] REQ {m['seq']}: {m['msgs']} msgs, {m['tools']} tools, "
+                        f"{m['prompt_bytes']:,} B -> {VERBOSE_LOG_PATH}\033[0m\n")
+                    sys.stdout.flush()
+                except Exception:
+                    pass
 
             # Visual indicator that request is in flight
             sys.stdout.write(f"\033[2m⚡ Exchanging tokens with {self.model_id}...\033[0m\r")
@@ -594,6 +698,11 @@ class ThinkingOpenAIServerModel(OpenAIServerModel):
                                 if k != "image_paths":
                                     tc.function.arguments.pop(k, None)
                                 break
+                    elif tc.function.name in ["gemini", "gemini_consult", "consult", "consult_gemini", "ask_gemini", "gemini_ask", "google_gemini"]:
+                        tc.function.name = "gemini_consult"
+                        for k in ["question", "q", "input", "message"]:
+                            if k in tc.function.arguments and "prompt" not in tc.function.arguments:
+                                tc.function.arguments["prompt"] = tc.function.arguments.pop(k)
             return message
 
         content = message.content or ""
@@ -617,6 +726,8 @@ class ThinkingOpenAIServerModel(OpenAIServerModel):
                 clean_name = "web_search"
             elif clean_name in ["web_fetch", "fetch_webpage", "visit_webpage", "fetch_url", "read_url", "read_webpage", "scrape"]:
                 clean_name = "web_fetch"
+            elif clean_name in ["gemini", "gemini_consult", "consult", "consult_gemini", "ask_gemini", "gemini_ask", "google_gemini"]:
+                clean_name = "gemini_consult"
 
             clean_args = args
             if isinstance(clean_args, str):
@@ -631,6 +742,8 @@ class ThinkingOpenAIServerModel(OpenAIServerModel):
                         clean_args = {"query": clean_args.strip()}
                     elif clean_name == "web_fetch":
                         clean_args = {"url": clean_args.strip()}
+                    elif clean_name == "gemini_consult":
+                        clean_args = {"prompt": clean_args.strip()}
                     else:
                         clean_args = {"input": clean_args.strip()}
             elif not isinstance(clean_args, dict):
@@ -644,6 +757,10 @@ class ThinkingOpenAIServerModel(OpenAIServerModel):
                 for k in ["link", "href", "input"]:
                     if k in clean_args and "url" not in clean_args:
                         clean_args["url"] = clean_args.pop(k)
+            elif clean_name == "gemini_consult" and isinstance(clean_args, dict):
+                for k in ["question", "q", "input", "message"]:
+                    if k in clean_args and "prompt" not in clean_args:
+                        clean_args["prompt"] = clean_args.pop(k)
 
             if clean_name == "vision_tool" and isinstance(clean_args, dict):
                 if "image_path" in clean_args and "image_paths" not in clean_args:
@@ -833,7 +950,8 @@ def agentic_browser_tool(command: str) -> str:
     Yandex/Chromium session (CDP port 9222) via the agentic-browser skill
     (~/.agents/skills/agentic-browser/scripts/agent.js). If the browser is not
     reachable the skill auto-launches it with the real user profile (logins and
-    cookies preserved). Supported commands (pass as one string):
+    cookies preserved). Supported commands (pass as one string; arguments are
+    shell-tokenized, so quote anything containing spaces):
       tabs                                  - list open tabs
       goto <url>                            - navigate and wait for network idle
       screenshot [path]                     - capture the active tab
@@ -844,23 +962,30 @@ def agentic_browser_tool(command: str) -> str:
       input <target> <value>                - human-like step-fill an input field
       click <target>                        - click by text/data-marker/aria-label
       select-option <target> <option>       - pick a dropdown/radio option
+      select <target>                       - select a quiz radio/checkbox (no submit)
+      type <text> [delayMs]                 - type into an open-ended field (~200ms/char)
+      type-file <path> [delayMs]            - type file contents into a field/editor
+      wait-quiz [previousQuestion]          - block until a quiz question appears (JSON)
       scroll [down|up|top|bottom]           - scroll page or element into view
       upload <file...|dir>                  - upload files to <input type=file>
       eval "<js>"                           - run JS in the page, JSON result
       reset-viewport                        - fix emulated viewport issues
     Optional target filters before the command: --url=<substr> or --tab=<index>.
+    (The quizmaster tool owns the full wait-quiz/select/type quiz loop; the raw
+    quiz commands above are only for one-off page interactions.)
 
     Args:
         command: The agent.js command string, e.g. "goto https://example.com"
-                 or "--url=publishing map".
+                 or '--url=publishing map'.
     """
+    import shlex
     import subprocess as _sp
-    script = os.path.expanduser("~/.agents/skills/agentic-browser/scripts/agent.js")
+    script = _skill_script("agentic-browser", "agent.js")
     if not os.path.exists(script):
         return f"agentic-browser skill not found at {script}"
     try:
         res = _sp.run(
-            ["node", script] + command.split(),
+            ["node", script] + shlex.split(command),
             capture_output=True, text=True, timeout=240,
         )
         out = (res.stdout or "").strip()
@@ -991,7 +1116,7 @@ def quizmaster(max_questions: int = 0) -> str:
     import time
     import urllib.request
 
-    script_path = os.path.expanduser("~/.agents/skills/agentic-browser/scripts/agent.js")
+    script_path = _skill_script("agentic-browser", "agent.js")
     prev_q = ""
     answered_count = 0
     results_summary = []
@@ -1123,86 +1248,541 @@ def quizmaster(max_questions: int = 0) -> str:
     return f"QuizMaster completed. Processed {answered_count} question(s):\n" + "\n".join(results_summary)
 
 @tool
-def wait_for_quiz_question(previous_question: str = "") -> str:
+def gemini_consult(prompt: str, new_conversation: bool = False) -> str:
     """
-    Waits in blocking mode for an active quiz question to appear or update in the connected Yandex/Chromium browser session on port 9222.
-    Returns JSON containing the detected question text, question type ('choice' or 'open_ended'), options, and page url.
+    Consult Google Gemini (the logged-in web session in the CDP Chrome on port
+    9222) and return its reply. Drives gemini.google.com directly over CDP:
+    if the debug browser is not running it is launched automatically via the
+    agentic-browser skill's harness-agnostic ensure-cdp.sh, then the Gemini tab
+    is activated (the SPA only renders conversation content while visible),
+    the prompt is injected into the composer, Enter is sent (synthetic, then
+    CDP, then a trusted click on Send), the reply is polled out of the DOM, and
+    the conversation URL is pinned in smolagent state.
+    Set new_conversation=True to start a fresh chat instead of continuing the
+    pinned conversation. A pinned conversation that refuses to send falls back
+    to a fresh chat automatically.
 
     Args:
-        previous_question: Optional text or number of the previously answered question (e.g. 'Question 1 of 7') to avoid duplicate triggers.
+        prompt: The question or instruction to send to Gemini.
+        new_conversation: Start a fresh chat instead of continuing the pinned
+            conversation.
     """
-    import subprocess
-    import os
-    script_path = os.path.expanduser("~/.agents/skills/agentic-browser/scripts/agent.js")
-    cmd = ["node", script_path, "wait-quiz"]
-    if previous_question:
-        cmd.append(previous_question)
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        return res.stdout.strip() or res.stderr.strip() or "No quiz question detected."
-    except subprocess.TimeoutExpired:
-        return "Timeout waiting for quiz question."
-    except Exception as e:
-        return f"Error executing wait-quiz: {str(e)}"
+        return _gemini_consult_impl(prompt, new_conversation)
+    except Exception as exc:
+        return f"GEMINI: internal error ({type(exc).__name__}): {exc}"
 
-@tool
-def select_quiz_option(option_text_or_index: str) -> str:
-    """
-    Non-intrusively selects a multiple-choice radio button, checkbox, or option button on the active quiz page in the browser without submitting.
 
-    Args:
-        option_text_or_index: The exact or partial label text of the option, or its 0-based index.
-    """
-    import subprocess
+def _gemini_consult_impl(prompt: str, new_conversation: bool = False) -> str:
     import os
-    script_path = os.path.expanduser("~/.agents/skills/agentic-browser/scripts/agent.js")
-    cmd = ["node", script_path, "select", option_text_or_index]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        return res.stdout.strip() or res.stderr.strip() or "Option selected."
-    except Exception as e:
-        return f"Error executing select: {str(e)}"
-
-@tool
-def type_quiz_answer(answer_text: str, delay_ms: int = 200) -> str:
-    """
-    Simulates realistic human typing into an open-ended quiz input field or textarea at the specified keystroke speed (~200ms per character).
-
-    Args:
-        answer_text: The answer string to type into the open-ended question text field.
-        delay_ms: Delay in milliseconds between each typed character (default is 200ms).
-    """
+    import glob as _glob
+    import re as _re
     import subprocess
-    import os
-    script_path = os.path.expanduser("~/.agents/skills/agentic-browser/scripts/agent.js")
-    cmd = ["node", script_path, "type", answer_text, str(delay_ms)]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-        return res.stdout.strip() or res.stderr.strip() or "Answer typed."
-    except Exception as e:
-        return f"Error executing type: {str(e)}"
+    import time as _time
+    import urllib.error
+    import urllib.request
 
-@tool
-def type_quiz_file(file_path: str, delay_ms: int = 200) -> str:
-    """
-    Types code or text from a file into the active Monaco editor or open-ended text input at ~200ms/char with tab indentation.
+    import websocket
 
-    Args:
-        file_path: Absolute or relative path to the file whose contents should be typed.
-        delay_ms: Delay in milliseconds between keystrokes (default 200ms).
-    """
-    import subprocess
-    import os
-    script_path = os.path.expanduser("~/.agents/skills/agentic-browser/scripts/agent.js")
-    resolved_path = os.path.abspath(os.path.expanduser(file_path))
-    if not os.path.exists(resolved_path):
-        return f"Error: File {resolved_path} does not exist."
-    cmd = ["node", script_path, "type-file", resolved_path, str(delay_ms)]
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        return res.stdout.strip() or res.stderr.strip() or "File typed successfully."
-    except Exception as e:
-        return f"Error executing type-file: {str(e)}"
+    CDP_PORT = int(os.environ.get("GEMINI_CDP_PORT") or 9222)
+    CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
+    STATE = os.path.expanduser("~/.local/state/smolagent/gemini_consult.json")
+    GEMINI = "https://gemini.google.com/"
+    DEADLINE = _time.monotonic() + 290
+
+    def _cdp_json(path, timeout=6):
+        return json.loads(
+            urllib.request.urlopen(f"{CDP_URL}{path}", timeout=timeout).read()
+        )
+
+    def _cdp_alive():
+        try:
+            _cdp_json("/json/version")
+            return True
+        except Exception:
+            return False
+
+    def _browser_cmd(method, params=None):
+        """Browser-level CDP command over a fresh websocket."""
+        import base64
+        import struct
+
+        ver = _cdp_json("/json/version")
+        ws_url = ver["webSocketDebuggerUrl"]
+        ws = websocket.create_connection(
+            ws_url,
+            suppress_origin=True,
+            max_size=None,
+            timeout=15,
+        )
+        try:
+            ws.send(
+                json.dumps({"id": 1, "method": method, "params": params or {}})
+            )
+            deadline = _time.monotonic() + 15
+            while _time.monotonic() < deadline:
+                try:
+                    msg = json.loads(ws.recv())
+                except (websocket.WebSocketTimeoutException,
+                        websocket.WebSocketConnectionClosedException,
+                        OSError):
+                    continue  # busy renderer: keep waiting until the deadline
+                if msg.get("id") == 1:
+                    return msg.get("result") or {}
+            return {}
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    # ---- launch CDP Chrome if missing (harness-agnostic; agentic-browser skill)
+    if not _cdp_alive():
+        script = None
+        for cand in (
+            _skill_script("agentic-browser", "ensure-cdp.sh"),
+        ):
+            if os.path.exists(cand):
+                script = cand
+                break
+        if script is None:
+            hits = subprocess.run(
+                ["find", "/home", "/root", "/usr/local", "-maxdepth", "8",
+                 "-path", "*/agentic-browser/scripts/ensure-cdp.sh",
+                 "-print", "-quit"],
+                capture_output=True, text=True, timeout=30,
+            ).stdout.splitlines()
+            script = hits[0].strip() if hits else None
+        if script is None:
+            return (
+                "GEMINI: CDP browser not reachable and no ensure-cdp.sh found "
+                "for the agentic-browser skill (looked in ~/.agents/skills and "
+                "via find /home /root /usr/local)."
+            )
+        try:
+            proc = subprocess.run(
+                ["bash", script, "--port", str(CDP_PORT)],
+                capture_output=True, text=True, timeout=120,
+            )
+        except Exception as exc:
+            return f"GEMINI: ensure-cdp.sh failed to run: {exc}"
+        if not _cdp_alive():
+            tail = (proc.stderr or proc.stdout or "").strip()
+            return (
+                "GEMINI: CDP browser not reachable even after "
+                f"{script} --port {CDP_PORT} (exit={proc.returncode}): "
+                f"{tail[-400:]}"
+            )
+
+    # ---- pinned conversation (unless starting fresh)
+    pinned = None
+    if not new_conversation:
+        try:
+            with open(STATE) as fh:
+                pinned = json.load(fh).get("conv_id")
+        except Exception:
+            pinned = None
+    # ---- find or adopt a Gemini tab, activate it, clean extra tabs
+    tabs = [t for t in _cdp_json("/json/list") if t.get("type") == "page"]
+    gemini_tabs = [
+        t for t in tabs
+        if t.get("url", "").startswith(GEMINI) and "/app/" in t.get("url", "")
+        or t.get("url", "").startswith(GEMINI)
+    ]
+    tab = None
+    if pinned and not new_conversation:
+        tab = next(
+            (t for t in gemini_tabs if f"/app/{pinned}" in t.get("url", "")),
+            None,
+        )
+    if tab is None:
+        tab = next(
+            (t for t in gemini_tabs if t.get("url", "").startswith(GEMINI)),
+            None,
+        )
+    if tab is None:
+        target = f"{GEMINI}app" if (pinned and not new_conversation) else GEMINI
+        try:
+            tab = _browser_cmd("Target.createTarget", {"url": target})
+        except Exception:
+            tab = None
+        if tab is None or not tab.get("targetId"):
+            return "GEMINI: could not open a Gemini tab (Target.createTarget failed)."
+        tab_id = tab["targetId"]
+        tab = {"id": tab_id, "url": target}
+    tab_id = tab["id"]
+
+    # activate the tab: gemini's SPA only renders conversation content while visible
+    _browser_cmd("Target.activateTarget", {"targetId": tab_id})
+
+    # close leftover gemini tabs so they don't pile up
+    for t in tabs:
+        tid = t.get("id")
+        url = t.get("url", "")
+        if tid and tid != tab_id and (url.startswith(GEMINI) or url == "about:blank"):
+            try:
+                _browser_cmd("Target.closeTarget", {"targetId": tid})
+            except Exception:
+                pass
+
+    ws = websocket.create_connection(
+        f"ws://127.0.0.1:{CDP_PORT}/devtools/page/{tab_id}",
+        suppress_origin=True,
+        max_size=None,
+        timeout=30,
+    )
+    msg_id = [0]
+
+    def cdp(method, params=None):
+        msg_id[0] += 1
+        mid = msg_id[0]
+        ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        deadline = _time.monotonic() + 30
+        while _time.monotonic() < deadline:
+            try:
+                msg = json.loads(ws.recv())
+            except (websocket.WebSocketTimeoutException,
+                    websocket.WebSocketConnectionClosedException,
+                    OSError):
+                continue  # busy renderer: keep waiting until the deadline
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(f"{method}: {msg['error']}")
+                return msg.get("result", {})
+        raise TimeoutError(f"CDP {method} timed out")
+
+    def navigate(url):
+        cdp("Page.navigate", {"url": url})
+        _time.sleep(1.5)
+
+    def eval_js(expr):
+        try:
+            res = cdp("Runtime.evaluate",
+                      {"expression": expr, "returnByValue": True, "awaitPromise": True})
+            return res.get("result", {}).get("value", "")
+        except Exception:
+            return ""
+
+    def composer_text():
+        return eval_js(
+            "(() => { const ta = document.querySelector('rich-textarea [contenteditable=\"true\"], rich-textarea .ql-editor');"
+            " return ta ? (ta.innerText || ta.value || '') : ''; })()"
+        )
+
+    def composer_ready():
+        return bool(eval_js(
+            "(() => { const ta = document.querySelector('rich-textarea [contenteditable=\"true\"], rich-textarea .ql-editor');"
+            " return !!(ta && (ta.innerText || '').trim().length > 0 || ta); })()"
+        ))
+
+    def wait_for(fn, timeout=30, interval=1.0):
+        end = _time.monotonic() + timeout
+        while _time.monotonic() < end:
+            val = fn()
+            if val:
+                return val
+            _time.sleep(interval)
+        return fn()
+
+    READ_JS = (
+        "(() => {"
+        " const blocks = Array.from(document.querySelectorAll('.response-content'));"
+        " const last = blocks[blocks.length - 1];"
+        " let text = '';"
+        " if (last) {"
+        "  const md = last.querySelector('.markdown, .model-response-text');"
+        "  if (md) text = md.innerText || '';"
+        "  else { const c = last.cloneNode(true); c.querySelectorAll('.cdk-visually-hidden').forEach(e => e.remove()); text = c.innerText || ''; }"
+        " }"
+        " return JSON.stringify({count: blocks.length,"
+        "  uq: document.querySelectorAll('.user-query-container').length,"
+        "  generating: !!document.querySelector('button[aria-label=\"Stop response\"]'),"
+        "  url: location.href, text: text.slice(0, 30000)}); })()"
+    )
+
+    def read_state():
+        raw = eval_js(READ_JS)
+        try:
+            return json.loads(raw) if raw else {"count": 0, "uq": 0, "generating": False, "url": "", "text": ""}
+        except Exception:
+            return {"count": 0, "uq": 0, "generating": False, "url": "", "text": ""}
+    CLEAR_JS = (
+        "(() => {"
+        " const ta = document.querySelector('rich-textarea [contenteditable=\"true\"], rich-textarea .ql-editor');"
+        " if (!ta) return 0;"
+        " ta.focus();"
+        " const s = window.getSelection();"
+        " s.selectAllChildren(ta);"
+        " document.execCommand('delete', false, null);"
+        " return 1; })()"
+    )
+
+    CLICK_JS = (
+        "(() => {"
+        " const b = Array.from(document.querySelectorAll('button'))"
+        "  .find(x => x.getAttribute('aria-label') === 'Send message');"
+        " if (!b || b.disabled) return '';"
+        " b.scrollIntoView({block: 'center'});"
+        " const rc = b.getBoundingClientRect();"
+        " return JSON.stringify({x: rc.x + rc.width / 2, y: rc.y + rc.height / 2}); })()"
+    )
+
+    def _norm(s):
+        return _re.sub(r"\s+", " ", (s or "").strip())
+
+    def inject():
+        """Clear any stale draft, then click the composer, type the prompt, verify."""
+        probe = prompt[:60].strip()
+        for attempt in (1, 2):
+            eval_js(CLEAR_JS)
+            rect_raw = eval_js(
+                "(() => { const ta = document.querySelector('rich-textarea [contenteditable=\"true\"], rich-textarea .ql-editor');"
+                " if (!ta) return '';"
+                " ta.scrollIntoView({block: 'center'});"
+                " const rc = ta.getBoundingClientRect();"
+                " return JSON.stringify({x: rc.x + rc.width / 2, y: rc.y + Math.min(rc.height / 2, 40)}); })()"
+            )
+            if not rect_raw:
+                _time.sleep(2)
+                continue
+            try:
+                rc = json.loads(rect_raw)
+                cdp("Input.dispatchMouseEvent",
+                    {"type": "mousePressed", "x": rc["x"], "y": rc["y"],
+                     "button": "left", "clickCount": 1})
+                cdp("Input.dispatchMouseEvent",
+                    {"type": "mouseReleased", "x": rc["x"], "y": rc["y"],
+                     "button": "left", "clickCount": 1})
+            except Exception:
+                pass
+            _time.sleep(0.4)
+            cdp("Input.insertText", {"text": prompt})
+            _time.sleep(0.6)
+            got = _norm(composer_text())
+            if probe and _norm(probe) in got:
+                return True
+            _time.sleep(1.5)
+        return False
+
+    def sent_after(base, origin_url):
+        # base = {uq, count, text} captured AFTER the conv finished rendering.
+        # A bare count>base is NOT enough: late rendering of history can raise
+        # the count without any send (that race returned a stale reply once).
+        st = read_state()
+        if st.get("generating"):
+            return True
+        if st.get("uq", 0) > base["uq"]:
+            return True
+        url = st.get("url", "")
+        if url and origin_url and not url.startswith(origin_url):
+            return True
+        if st.get("count", 0) > base["count"] and st.get("text", "") != base["text"]:
+            return True
+        ct = _norm(composer_text())
+        if not ct and probe_in_composer:
+            return True
+        return False
+
+    def send_chain(base, origin_url):
+        """(A) synthetic Enter -> (B) CDP Enter -> (C) trusted click on Send."""
+        for label, act in (
+            ("synthetic-enter",
+             lambda: eval_js(
+                 "(() => {"
+                 " const ta = document.querySelector('rich-textarea [contenteditable=\"true\"], rich-textarea .ql-editor');"
+                 " if (!ta) return 'no-editor';"
+                 " ta.focus();"
+                 " const e = new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, which: 13,"
+                 "  bubbles: true, cancelable: true});"
+                 " ta.dispatchEvent(e);"
+                 " return 'dp=' + e.defaultPrevented; })()")),
+            ("cdp-enter",
+             lambda: cdp("Input.dispatchKeyEvent",
+                         {"type": "rawKeyDown", "key": "Enter", "code": "Enter",
+                          "text": "\r", "unmodifiedText": "\r",
+                          "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})),
+            ("click-send", None),
+        ):
+            if act is not None:
+                try:
+                    act()
+                except Exception:
+                    pass
+            else:
+                rc_raw = eval_js(CLICK_JS)
+                if rc_raw:
+                    try:
+                        rc = json.loads(rc_raw)
+                        cdp("Input.dispatchMouseEvent",
+                            {"type": "mousePressed", "x": rc["x"], "y": rc["y"],
+                             "button": "left", "clickCount": 1})
+                        cdp("Input.dispatchMouseEvent",
+                            {"type": "mouseReleased", "x": rc["x"], "y": rc["y"],
+                             "button": "left", "clickCount": 1})
+                    except Exception:
+                        pass
+            for _ in range(4):
+                _time.sleep(3)
+                if sent_after(base, origin_url):
+                    return label
+        return None
+    # ---- navigate to pinned conversation (or fresh chat), wait for composer
+    target_url = GEMINI + "app"
+    if pinned and not new_conversation:
+        target_url = f"{GEMINI}app/{pinned}"
+    navigate(target_url)
+
+    def _composer_present():
+        return bool(eval_js(
+            "!!document.querySelector('rich-textarea [contenteditable=\"true\"], rich-textarea .ql-editor')"))
+
+    ready = wait_for(_composer_present, timeout=30)
+    if not ready:
+        # page may be stuck logged-out or slow; retry with a fresh nav, then a
+        # hard reload before giving up
+        navigate(GEMINI + "app")
+        ready = wait_for(_composer_present, timeout=20)
+        if not ready:
+            try:
+                cdp("Page.reload", {"ignoreCache": True})
+            except Exception:
+                pass
+            ready = wait_for(_composer_present, timeout=20)
+    if not ready:
+        diag = eval_js("document.body ? document.body.innerText.slice(0, 300) : 'no-body'")
+        return f"GEMINI: no composer found after navigation. Page says: {diag}"
+
+    # give a conv page time to render history (it only renders while visible),
+    # then wait until the rendered counts STOP changing: baselining mid-render
+    # makes the late history look like a brand-new exchange.
+    if "/app/" in eval_js("location.href"):
+        wait_for(lambda: eval_js(
+            "document.querySelectorAll('.response-content, .user-query-container').length > 0 || null"),
+            timeout=12, interval=1.5)
+        prev = None
+        stable_reads = 0
+        end = _time.monotonic() + 15
+        while _time.monotonic() < end:
+            st = read_state()
+            sig = (st.get("uq"), st.get("count"))
+            if sig == prev:
+                stable_reads += 1
+                if stable_reads >= 2:
+                    break
+            else:
+                stable_reads = 0
+                prev = sig
+            _time.sleep(1.5)
+
+    base = read_state()
+    base_uq = base.get("uq", 0)
+    base_count = base.get("count", 0)
+    base_text = base.get("text", "")
+    origin_url = base.get("url", "") or eval_js("location.href")
+
+    # ---- inject + send; fall back to a fresh chat if the pinned conv swallows it
+    probe_in_composer = inject()
+    if not probe_in_composer:
+        return "GEMINI: could not inject the prompt into the composer (text never appeared)."
+
+    method = send_chain(base, origin_url)
+
+    if method is None and "/app/" in eval_js("location.href"):
+        # pinned conversation refused every send method -> restart in a fresh chat
+        navigate(GEMINI + "app")
+        wait_for(_composer_present, timeout=30)
+        _time.sleep(2)
+        base = read_state()
+        base_uq = base.get("uq", 0)
+        base_count = base.get("count", 0)
+        base_text = base.get("text", "")
+        origin_url = eval_js("location.href")
+        if inject():
+            method = send_chain(base, origin_url)
+
+    if method is None:
+        st = read_state()
+        diag = (f"generating={st.get('generating')} count={st.get('count')} "
+                f"url={st.get('url')} composer={_norm(composer_text())[:80]!r}")
+        return f"GEMINI: send did not take effect after all methods. {diag}"
+
+    # ---- pin the conversation from the URL. The URL lags the send by a few
+    # seconds (stays /app right after send), so pinning happens lazily: once
+    # here if the URL is already there, and on every poll iteration after.
+    pinned_now = [None]
+
+    def _write_state(conv_id):
+        try:
+            os.makedirs(os.path.dirname(STATE), exist_ok=True)
+            with open(STATE, "w") as fh:
+                json.dump({"conv_id": conv_id, "updated": _time.time()}, fh)
+        except Exception:
+            pass
+
+    m = _re.search(r"/app/([0-9a-f]{16,})", eval_js("location.href") or "")
+    if m:
+        pinned_now[0] = m.group(1)
+        _write_state(pinned_now[0])
+
+    # ---- poll for the reply
+    stable = 0
+    last_text = ""
+    swallowed_since = None
+    while _time.monotonic() < DEADLINE:
+        st = read_state()
+        gen = st.get("generating")
+        count = st.get("count", 0)
+        text = st.get("text", "")
+        m = _re.search(r"/app/([0-9a-f]{16,})", st.get("url", "") or "")
+        if m and m.group(1) != pinned_now[0]:
+            pinned_now[0] = m.group(1)
+            _write_state(pinned_now[0])
+        if not gen:
+            if st.get("uq", 0) > base_uq or count > base_count or text != base_text:
+                if text and text == last_text:
+                    stable += 1
+                else:
+                    stable = 0
+                    last_text = text
+                if stable >= 2 and text.strip():
+                    conv = _re.search(r"/app/([0-9a-f]+)", st.get("url", ""))
+                    conv_s = conv.group(1)[:12] if conv else "?"
+                    return truncate_tool_output(
+                        f"[Gemini reply · conv {conv_s} · via {method}]\n\n{text.strip()}"
+                    )
+            else:
+                # no new activity at all
+                if swallowed_since is None:
+                    swallowed_since = _time.monotonic()
+                elif _time.monotonic() - swallowed_since > 45:
+                    return ("GEMINI: send registered but no reply appeared "
+                            "(conversation page may be stuck). "
+                            f"count={count} url={st.get('url')}")
+        else:
+            swallowed_since = None
+            stable = 0
+            last_text = text
+        _time.sleep(2.5)
+
+    st = read_state()
+    text = st.get("text", "")
+    if text.strip():
+        return truncate_tool_output(f"[Gemini reply · partial]\n\n{text.strip()}")
+    return "GEMINI: timed out waiting for a reply."
+
+def _skill_script(skill: str, script: str) -> str:
+    """Resolve a skill script: installed skills dir first, then this repo's
+    vendored copy (vendor/<skill>/scripts/<script>) so the repo works even
+    without a global ~/.agents/skills install."""
+    candidates = (
+        os.path.expanduser(f"~/.agents/skills/{skill}/scripts/{script}"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     "vendor", skill, "scripts", script),
+    )
+    for cand in candidates:
+        if os.path.exists(cand):
+            return cand
+    return candidates[0]
 
 @tool
 def vision_tool(image_paths: list[str], prompt: str = "Describe and compare these images in detail, answering any questions.") -> str:
@@ -1220,11 +1800,7 @@ def vision_tool(image_paths: list[str], prompt: str = "Describe and compare thes
     import glob
     from pathlib import Path
 
-    skill_script = os.path.expanduser("~/.agents/skills/vision/scripts/vision_tool.py")
-    if not os.path.exists(skill_script):
-        fallback = os.path.expanduser("~/PythonProjects/workplace-setup/vision/scripts/vision_tool.py")
-        if os.path.exists(fallback):
-            skill_script = fallback
+    skill_script = _skill_script("vision", "vision_tool.py")
 
     # Normalize image_paths: can be list, str, json string, or comma-separated
     raw_inputs = []
@@ -1285,7 +1861,7 @@ def vision_tool(image_paths: list[str], prompt: str = "Describe and compare thes
 
 def _load_web_search_module():
     import importlib.util
-    skill_script = os.path.expanduser("~/.agents/skills/web-search/scripts/web_search.py")
+    skill_script = _skill_script("web-search", "web_search.py")
     if not os.path.exists(skill_script):
         raise FileNotFoundError(f"Web search skill script not found: {skill_script}")
     spec = importlib.util.spec_from_file_location("web_search_skill", skill_script)
@@ -1332,47 +1908,6 @@ def web_fetch(url: str, max_chars: int = 15000) -> str:
         return ws.fetch_webpage(url=url, max_chars=max_chars)
     except Exception as e:
         return f"Error fetching webpage: {str(e)}"
-
-def get_auth_token():
-    if os.environ.get("GEMINI_API_KEY"):
-        return os.environ["GEMINI_API_KEY"]
-    return "not-needed"
-
-def get_available_models(api_base="http://127.0.0.1:8000/v1"):
-    import urllib.request
-    base = api_base.rstrip("/")
-    try:
-        req = urllib.request.Request(f"{base}/models", headers={"User-Agent": "smolagent-client"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            models = [m["id"] for m in data.get("data", []) if "id" in m]
-            if models:
-                return models
-    except Exception:
-        pass
-    # Strata returns data: [] from /v1/models while engine is unloaded; check /health
-    root_url = base[:-3] if base.endswith("/v1") else base
-    try:
-        req = urllib.request.Request(f"{root_url}/health", headers={"User-Agent": "smolagent-client"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            health = json.loads(resp.read().decode("utf-8"))
-            if health.get("service") == "strata" and health.get("model"):
-                return [health["model"]]
-    except Exception:
-        pass
-    return []
-
-
-# --- Context handoff: monitor context fill; once ~90% of the context window
-# --- is used, persist a plan-style roster to ~/handoff.txt, drop the dialogue
-# --- history, and seamlessly infuse the roster back into THIS session's memory
-# --- so the conversation continues inline. Set SMOLAGENT_HANDOFF_DETACHED=1
-# --- to additionally spawn a detached observer session via ~/agent.sh.
-# Context window == the Strata KV cache size; discovered live from the running
-# server (env var is only a fallback / test override). Not an independent constant.
-CONTEXT_WINDOW = int(os.environ.get("SMOLAGENT_CONTEXT_WINDOW") or 40960)
-HANDOFF_THRESHOLD_OVERRIDE = os.environ.get("SMOLAGENT_HANDOFF_TOKENS")
-
 
 def get_context_window(api_base=None) -> int:
     """Return the live KV-cache / context size reported by the running server."""
@@ -1710,8 +2245,10 @@ def _patch_step_summary(agent) -> None:
                 try:
                     return _orig_exec(tool_name, arguments, *a, **kw)
                 finally:
-                    _TOOL_CALL_LOG.append(
-                        (time.monotonic(), str(tool_name), time.perf_counter() - t0))
+                    _dsec = time.perf_counter() - t0
+                    _TOOL_CALL_LOG.append((time.monotonic(), str(tool_name), _dsec))
+                    if VERBOSE_LOG:
+                        _verbose_event("tool", name=str(tool_name), dur_s=round(_dsec, 3))
 
             agent.execute_tool_call = _timed_exec
             agent._tool_time_wrapped = True
@@ -2446,13 +2983,14 @@ def main():
         **model_kwargs,
     )
     agent = ToolCallingAgent(
-        tools=[quizmaster, execute_bash, bash_tool, agentic_browser_tool, handoff_tool, wait_for_quiz_question, select_quiz_option, type_quiz_answer, type_quiz_file, vision_tool, web_search, web_fetch],
+        tools=[quizmaster, execute_bash, bash_tool, agentic_browser_tool, handoff_tool, gemini_consult, vision_tool, web_search, web_fetch],
         model=model,
         max_steps=1500
     )
     global CURRENT_AGENT
     CURRENT_AGENT = agent
     _patch_step_summary(agent)  # consolidated post-step summaries
+    _patch_cache_preserving_memory(agent)  # Strata KV-cache reuse across steps
 
     # Discover the live KV-cache / context window from the running server so
     # the 90% handoff threshold tracks the actual allocation, not a constant.
@@ -2639,6 +3177,186 @@ def main():
                     handoff_to_fresh_session(agent, console)
                 else:
                     maybe_handoff(agent, console)
+
+
+# ---------------------------------------------------------------------------
+# Cache-preserving agent memory — Strata KV-cache reuse across steps (task.txt)
+# ---------------------------------------------------------------------------
+# The engine reuses a parked prefill only when the next rendered request starts
+# with the parked sequence as an exact prefix. Stock smolagents breaks that:
+# ActionStep.to_messages renders the assistant turn as plain text
+# ("Calling tools:\n[...]") and the observation as USER text
+# ("Observation:\n..."), and get_clean_message_list keeps only {role, content},
+# dropping tool_calls / tool_call_id / reasoning_content. Every step then
+# re-renders history in a shape no earlier request used -> cached=0.
+# The patch restores the native shape: assistant turns carry reasoning_content
+# + tool_calls, results are role=tool messages matched by tool_call_id, which
+# the server template renders identically step over step (cache_exp2: native
+# echo => cached=225; text variants => 0).
+
+
+def _action_step_to_messages_native(self, summary_mode: bool = False):
+    """ActionStep.to_messages with native tool-calling shape."""
+    from smolagents.models import MessageRole
+
+    messages = []
+    out_msg = self.model_output_message
+    if out_msg is not None:
+        content = out_msg.content
+        if isinstance(content, list):
+            content = "\n".join(
+                el.get("text", "")
+                for el in content
+                if isinstance(el, dict) and el.get("type") == "text"
+            )
+        msg = ChatMessage(role=MessageRole.ASSISTANT, content=content or "")
+        if out_msg.tool_calls:
+            msg.tool_calls = list(out_msg.tool_calls)
+        reasoning = getattr(out_msg, "reasoning_content", None)
+        if reasoning:
+            msg.reasoning_content = reasoning
+        messages.append(msg)
+    elif self.model_output is not None and not summary_mode:
+        text = (
+            self.model_output.strip()
+            if isinstance(self.model_output, str)
+            else str(self.model_output)
+        )
+        messages.append(ChatMessage(role=MessageRole.ASSISTANT, content=text))
+    if self.observations_images:
+        messages.append(
+            ChatMessage(
+                role=MessageRole.USER,
+                content=[{"type": "image", **img} for img in self.observations_images],
+            )
+        )
+    if self.tool_calls:
+        obs = self.observations
+        if self.error is not None:
+            obs = (
+                f"Call id: {self.tool_calls[0].id}\n"
+                f"Error:\n{self.error}\n"
+                "Now let's retry: take care not to repeat previous errors! "
+                "If you have retried several times, try a completely different approach.\n"
+            )
+        obs = (obs or "").strip() or "(no output)"
+        for tc in self.tool_calls:
+            msg = ChatMessage(role=MessageRole.TOOL_RESPONSE, content=obs)
+            msg.tool_call_id = tc.id  # dynamic: ChatMessage has no such field
+            messages.append(msg)
+    return messages
+
+
+def _get_clean_message_list_native(
+    message_list,
+    role_conversions={},
+    convert_images_to_image_urls=False,
+    flatten_messages_as_text=False,
+):
+    """get_clean_message_list that also passes through tool_calls,
+    tool_call_id and reasoning_content so replayed memory keeps the exact
+    native shape the server template rendered for the parked request."""
+    import copy
+
+    from smolagents.models import ChatMessage, MessageRole
+    from smolagents.utils import encode_image_base64, make_image_url
+
+    output_message_list = []
+    message_list = copy.deepcopy(message_list)
+    for message in message_list:
+        if isinstance(message, dict):
+            message = ChatMessage.from_dict(message)
+        role = message.role
+        if role not in MessageRole.roles():
+            raise ValueError(
+                f"Incorrect role {role}, only {MessageRole.roles()} are supported for now."
+            )
+        if role in role_conversions:
+            message.role = role_conversions[role]
+        if isinstance(message.content, list):
+            for element in message.content:
+                if element.get("type") == "image":
+                    if convert_images_to_image_urls:
+                        element.update(
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": make_image_url(
+                                        encode_image_base64(element.pop("image"))
+                                    )
+                                },
+                            }
+                        )
+                    else:
+                        element["image"] = encode_image_base64(element["image"])
+        tc_list = getattr(message, "tool_calls", None)
+        tc_id = getattr(message, "tool_call_id", None)
+        reasoning = getattr(message, "reasoning_content", None)
+        if tc_list or tc_id:
+            # Native assistant(tool_calls) / tool(result) turn: emit as-is.
+            # Bypasses the same-role merge below (its assert requires list
+            # content) so consecutive tool results each keep their own id.
+            content = message.content
+            if isinstance(content, list):
+                content = "\n".join(
+                    el.get("text", "")
+                    for el in content
+                    if isinstance(el, dict) and el.get("type") == "text"
+                )
+            entry = {"role": message.role, "content": content or None}
+            if tc_list:
+                entry["tool_calls"] = [
+                    {
+                        "id": t.id,
+                        "type": getattr(t, "type", "function"),
+                        "function": {
+                            "name": t.function.name,
+                            "arguments": (
+                                json.dumps(t.function.arguments)
+                                if isinstance(t.function.arguments, (dict, list))
+                                else t.function.arguments
+                            ),
+                        },
+                    }
+                    for t in tc_list
+                ]
+            if tc_id:
+                entry["tool_call_id"] = tc_id
+            if reasoning:
+                entry["reasoning_content"] = reasoning
+            output_message_list.append(entry)
+            continue
+        if len(output_message_list) > 0 and message.role == output_message_list[-1]["role"]:
+            assert isinstance(message.content, list), "Error: wrong content:" + str(message.content)
+            if flatten_messages_as_text:
+                output_message_list[-1]["content"] += "\n" + message.content[0]["text"]
+            else:
+                for el in message.content:
+                    if el["type"] == "text" and output_message_list[-1]["content"][-1]["type"] == "text":
+                        output_message_list[-1]["content"][-1]["text"] += "\n" + el["text"]
+                    else:
+                        output_message_list[-1]["content"].append(el)
+        else:
+            if flatten_messages_as_text:
+                content = message.content[0]["text"]
+            else:
+                content = message.content
+            output_message_list.append({"role": message.role, "content": content})
+    return output_message_list
+
+
+def _patch_cache_preserving_memory(agent) -> None:
+    """Install the cache-preserving memory replay on a live agent."""
+    import smolagents.memory as _mem
+    import smolagents.models as _sm
+    from smolagents.models import MessageRole
+
+    _mem.ActionStep.to_messages = _action_step_to_messages_native
+    _sm.get_clean_message_list = _get_clean_message_list_native
+    agent.model.custom_role_conversions = {
+        MessageRole.TOOL_CALL: "assistant",
+        MessageRole.TOOL_RESPONSE: "tool",
+    }
 
 
 if __name__ == "__main__":

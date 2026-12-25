@@ -1,4 +1,6 @@
 .venv/
+.venv.old/
+node_modules/
 __pycache__/
 *.pyc
 *.bak-*
