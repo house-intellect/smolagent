@@ -12,12 +12,87 @@ while [ -L "$SELF" ]; do
 done
 SMOL_DIR="$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)"
 # Machine-local environment (e.g. GRAPHIX_TARGET for the remote Strata engine).
-# Not part of the repo; create it to avoid exporting vars by hand every run.
-if [ -f "$HOME/.config/smolagent/env.sh" ]; then
-    . "$HOME/.config/smolagent/env.sh"
+# Not part of the repo. Resolve -> create -> source: a fresh machine gets a
+# template file automatically, then missing values are prompted for below.
+SMOL_ENV="${SMOL_ENV:-$HOME/.config/smolagent/env.sh}"
+if [ ! -f "$SMOL_ENV" ]; then
+    mkdir -p "$(dirname "$SMOL_ENV")" 2>/dev/null
+    if cat > "$SMOL_ENV" 2>/dev/null <<'ENVEOF'
+# Machine-local environment for smolagent (sourced by agent.sh; not in the repo).
+# agent.sh prompts and appends values here on first run; or fill them in by hand:
+#export GRAPHIX_TARGET=user@host     # remote Strata engine, tunneled over SSH
+#export GRAPHIX_REMOTE_PORT=8080
+ENVEOF
+    then
+        chmod 600 "$SMOL_ENV" 2>/dev/null
+        echo "Created $SMOL_ENV (machine-local env; not part of the repo)."
+    fi
+fi
+if [ -f "$SMOL_ENV" ]; then
+    . "$SMOL_ENV"
 fi
 SCRIPT_PATH="$SMOL_DIR/smolagent.py"
-PYTHON_EXEC="$SMOL_DIR/.venv/bin/python"
+PYTHON_EXEC="${PYTHON_EXEC:-$SMOL_DIR/.venv/bin/python}"
+
+# 0. Resolve the Python environment at the expected location; if it is absent
+#    or unusable (missing interpreter or deps), create it — asking the user
+#    which method to use when interactive.
+python_env_ok() {
+    [ -x "$PYTHON_EXEC" ] && "$PYTHON_EXEC" -c \
+        'import smolagents, openai, rich, prompt_toolkit, websocket' >/dev/null 2>&1
+}
+
+create_env_with() {
+    case "$1" in
+        uv)
+            command -v uv >/dev/null 2>&1 || return 1
+            uv venv "$SMOL_DIR/.venv" >/dev/null 2>&1 &&
+                uv pip install --python "$PYTHON_EXEC" -q \
+                    -r "$SMOL_DIR/requirements.txt" >/dev/null 2>&1
+            ;;
+        venv)
+            command -v python3 >/dev/null 2>&1 || return 1
+            python3 -m venv "$SMOL_DIR/.venv" >/dev/null 2>&1 &&
+                "$PYTHON_EXEC" -m pip install -q \
+                    -r "$SMOL_DIR/requirements.txt" >/dev/null 2>&1
+            ;;
+        getpip)
+            command -v python3 >/dev/null 2>&1 || return 1
+            rm -rf "$SMOL_DIR/.venv"
+            python3 -m venv --without-pip "$SMOL_DIR/.venv" >/dev/null 2>&1 || return 1
+            GETPIP=""
+            if command -v curl >/dev/null 2>&1; then
+                GETPIP=$(curl -fsSL https://bootstrap.pypa.io/get-pip.py 2>/dev/null) || GETPIP=""
+            elif command -v wget >/dev/null 2>&1; then
+                GETPIP=$(wget -qO- https://bootstrap.pypa.io/get-pip.py 2>/dev/null) || GETPIP=""
+            fi
+            [ -n "$GETPIP" ] || return 1
+            printf '%s\n' "$GETPIP" | "$PYTHON_EXEC" - >/dev/null 2>&1 || return 1
+            "$PYTHON_EXEC" -m pip install -q \
+                -r "$SMOL_DIR/requirements.txt" >/dev/null 2>&1
+            ;;
+    esac
+}
+
+if ! python_env_ok; then
+    echo "Python environment not usable at $PYTHON_EXEC (missing or incomplete)."
+    REPLY_CHOICE=""
+    if [ -t 0 ]; then
+        printf 'Create it how?  1=uv  2=python3-venv+pip  3=venv --without-pip + get-pip [1-3]: '
+        IFS= read -r REPLY_CHOICE || REPLY_CHOICE=""
+    fi
+    case "$REPLY_CHOICE" in
+        1) create_env_with uv ;;
+        2) create_env_with venv ;;
+        *) create_env_with getpip ;;
+    esac
+    if ! python_env_ok; then
+        echo "Error: environment creation failed at $PYTHON_EXEC."
+        echo "Fix manually (e.g. sudo apt install python3-venv, or install uv) and re-run."
+        exit 1
+    fi
+    echo "Created $SMOL_DIR/.venv ($("$PYTHON_EXEC" --version 2>&1))."
+fi
 
 STRATA_HOST="${STRATA_HOST:-127.0.0.1}"
 # Remote fallback: when Strata is not installed locally, tunnel to this host's
@@ -208,9 +283,33 @@ if ! strata_ready; then
     else
         # Strata is not installed locally: tunnel to the remote Strata engine
         # (same config) and use that instead.
+        if [ -z "$GRAPHIX_TARGET" ] && [ -t 0 ]; then
+            printf 'Strata is not installed locally and GRAPHIX_TARGET is unset.\nRemote Strata engine target (user@host), blank to abort: '
+            IFS= read -r REPLY_TARGET || REPLY_TARGET=""
+            case "$REPLY_TARGET" in
+                *[!A-Za-z0-9._@-]*)
+                    echo "Invalid target '$REPLY_TARGET' (expected user@host)."
+                    REPLY_TARGET=""
+                    ;;
+            esac
+            if [ -n "$REPLY_TARGET" ]; then
+                printf 'Strata port on %s [%s]: ' "$REPLY_TARGET" "${GRAPHIX_REMOTE_PORT:-8080}"
+                IFS= read -r REPLY_PORT || REPLY_PORT=""
+                case "$REPLY_PORT" in
+                    ''|*[!0-9]*) REPLY_PORT="${GRAPHIX_REMOTE_PORT:-8080}" ;;
+                esac
+                GRAPHIX_TARGET="$REPLY_TARGET"
+                GRAPHIX_REMOTE_PORT="$REPLY_PORT"
+                {
+                    printf '\n# Added by agent.sh %s\nexport GRAPHIX_TARGET=%s\nexport GRAPHIX_REMOTE_PORT=%s\n' \
+                        "$(date +%Y-%m-%d)" "$GRAPHIX_TARGET" "$GRAPHIX_REMOTE_PORT"
+                } >> "$SMOL_ENV" 2>/dev/null
+                echo "Persisted to $SMOL_ENV."
+            fi
+        fi
         if [ -z "$GRAPHIX_TARGET" ]; then
             echo "Error: Strata not installed locally and not running on $STRATA_URL."
-            echo "Set GRAPHIX_TARGET=user@host to tunnel to a remote Strata engine."
+            echo "Set GRAPHIX_TARGET=user@host in $SMOL_ENV to tunnel to a remote Strata engine."
             exit 1
         fi
         echo "Strata not installed locally and not running on $STRATA_URL; tunnelling to $GRAPHIX_TARGET..."

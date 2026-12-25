@@ -125,14 +125,21 @@ agent is still running when the wait expires it is left running and the log path
 | `FIRECRAWL_API_KEY` | *(empty)* | Enables the Firecrawl search/scrape backends in `web_search`. |
 
 Machine-specific variables (e.g. `GRAPHIX_TARGET` when your Strata engine runs on
-another host) can be persisted in `~/.config/smolagent/env.sh` — `agent.sh` sources
-it at startup if present, so no env needs exporting by hand:
+another host) live in `~/.config/smolagent/env.sh` — never in the repo. `agent.sh`
+resolves it at startup (create → source); on a fresh machine the file is created
+from a template, and if `GRAPHIX_TARGET` is unresolved you are prompted for the
+remote host (and port), which are then persisted to that file:
 
 ```sh
 # ~/.config/smolagent/env.sh
 export GRAPHIX_TARGET=user@host
 export GRAPHIX_REMOTE_PORT=8080
 ```
+
+The Python environment resolves to `.venv` inside the repo (override with
+`PYTHON_EXEC`). If it is missing or incomplete, `agent.sh` asks which creation
+method to use (`uv`, `python3 -m venv` + pip, or `venv --without-pip` +
+get-pip.py — no sudo needed) and builds it from `requirements.txt`.
 
 ## Notes
 
