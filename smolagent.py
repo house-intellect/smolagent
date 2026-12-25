@@ -1909,6 +1909,40 @@ def web_fetch(url: str, max_chars: int = 15000) -> str:
     except Exception as e:
         return f"Error fetching webpage: {str(e)}"
 
+def get_auth_token():
+    if os.environ.get("GEMINI_API_KEY"):
+        return os.environ["GEMINI_API_KEY"]
+    return "not-needed"
+
+def get_available_models(api_base="http://127.0.0.1:8000/v1"):
+    import urllib.request
+    base = api_base.rstrip("/")
+    try:
+        req = urllib.request.Request(f"{base}/models", headers={"User-Agent": "smolagent-client"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            models = [m["id"] for m in data.get("data", []) if "id" in m]
+            if models:
+                return models
+    except Exception:
+        pass
+    # Strata returns data: [] from /v1/models while engine is unloaded; check /health
+    root_url = base[:-3] if base.endswith("/v1") else base
+    try:
+        req = urllib.request.Request(f"{root_url}/health", headers={"User-Agent": "smolagent-client"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+            if health.get("service") == "strata" and health.get("model"):
+                return [health["model"]]
+    except Exception:
+        pass
+    return []
+
+# Context window == the Strata KV cache size; discovered live from the running
+# server (env var is only a fallback / test override). Not an independent constant.
+CONTEXT_WINDOW = int(os.environ.get("SMOLAGENT_CONTEXT_WINDOW") or 65536)
+HANDOFF_THRESHOLD_OVERRIDE = os.environ.get("SMOLAGENT_HANDOFF_TOKENS")
+
 def get_context_window(api_base=None) -> int:
     """Return the live KV-cache / context size reported by the running server."""
     global CONTEXT_WINDOW
@@ -2808,8 +2842,6 @@ def _beep_soft_ambient() -> None:
             sys.stdout.flush()
         except Exception:
             pass
-    if pats and pats[0] == "done":
-        pass  # same signal reused for completion
 
 
 def _beep_timer_start(timeout_s: float) -> None:
